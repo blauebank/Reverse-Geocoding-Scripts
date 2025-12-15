@@ -1,227 +1,225 @@
 ﻿# =====================================================================
-# Reverse Geocoding (Land / Code / Staat / Stadt / SubLocation)
-# → schreibt IPTC und XMP Location Shown Felder
-# LocationIQ – API-Key wird aus Datei 'locationiq.key' geladen
-# Arbeitsverzeichnis wird aus 'reverse_geocoding_dir.txt' geladen
+# Reverse-Geocoding mit LocationIQ (EN-only), schreibt Country / Region / City in IPTC/XMP
+# Version 5.0 – Refactored mit gemeinsamer Library
 # =====================================================================
 
-Write-Host "### ReverseGeocoding-geoapify.ps1 – Version 2.0 – Loaded ###"
-Start-Sleep -Milliseconds 200
-Write-Host "### Skriptpfad: $PSCommandPath ###"
+param(
+    [switch]$DebugLog,
+    [switch]$OnlyImages,
+    [switch]$OnlyVideos
+)
 
+# =====================================================================
+# EINSTELLUNGEN – hier schnell anpassen:
+# =====================================================================
+# Verarbeitungsmodus: "All", "ImagesOnly", "VideosOnly"
+# (Parameter -OnlyImages oder -OnlyVideos überschreiben diese Einstellung)
+$ProcessMode = "All"
+# =====================================================================
 
-$exif = "C:\Program Files (x86)\= Grafik\ExifTool\ExifTool.exe"
-$ua   = "ReverseGeoScript/1.0 (non-commercial batch processing)"
+# Gemeinsame Library laden
+. "$PSScriptRoot\ReverseGeocoding-Lib.ps1"
+
+Write-Host "### ReverseGeocoding-LocationIQ.ps1 – Version 5.0 – Loaded ###"
+Start-Sleep -Milliseconds 80
+
+# Parameter überschreiben Konstante
+if ($OnlyImages) { $ProcessMode = "ImagesOnly" }
+if ($OnlyVideos) { $ProcessMode = "VideosOnly" }
 
 # ----------------------------------------------------------
-# Arbeitsverzeichnis aus externer Datei lesen
+# Skript-spezifische Konfiguration
 # ----------------------------------------------------------
-$dirFile = ".\reverse_geocoding_dir.txt"
-if (-not (Test-Path $dirFile)) {
-    Write-Host "FEHLER: Die Datei 'reverse_geocoding_dir.txt' existiert nicht."
-    exit
+$ua = "ReverseGeoScript/5.0 (EN-only)"
+
+$dirFile     = ".\ReverseGeocoding-locationiq-dir.txt"
+$keyFile     = ".\ReverseGeocoding-locationiq-key.key"
+$logFile     = ".\ReverseGeocoding-locationiq-log.log"
+$debugFile   = ".\ReverseGeocoding-locationiq-Debuglog.log"
+$counterFile = ".\ReverseGeocoding-locationiq-counter.json"
+$dailyLimit  = 4500
+
+# ----------------------------------------------------------
+# Logging (skript-spezifisch mit Debug-Option)
+# ----------------------------------------------------------
+function Log($msg) {
+    Write-GeoLog -Message $msg -LogFile $logFile
 }
 
-$dirPath = (Get-Content $dirFile -Raw).Trim()
-if ($dirPath -eq "") {
-    Write-Host "FEHLER: 'reverse_geocoding_dir.txt' ist leer."
-    exit
-}
-if (-not (Test-Path $dirPath)) {
-    Write-Host "FEHLER: Der angegebene Pfad existiert nicht:"
-    Write-Host "       $dirPath"
-    exit
+function DebugLog($msg) {
+    if ($DebugLog) {
+        $t = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        Add-Content $debugFile "$t  $msg"
+    }
 }
 
-$dir = (Get-Item $dirPath).FullName
-
-# ----------------------------------------------------------
-# API-Key laden
-# ----------------------------------------------------------
-$keyFile = ".\locationiq.key"
-if (-not (Test-Path $keyFile)) {
-    Write-Host "FEHLER: Die Datei 'locationiq.key' existiert nicht."
-    exit
-}
-$locationIQKey = (Get-Content $keyFile -Raw).Trim()
-if ($locationIQKey -eq "") { Write-Host "FEHLER: Key-Datei leer."; exit }
-
-# ----------------------------------------------------------
-# Limits & Logging
-# ----------------------------------------------------------
-$dailyLimit = 4300
-$logFile = ".\ReverseGeo.log"
-
-function Log {
-    param([string]$msg)
-    $timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-    Add-Content $logFile "$timestamp  $msg"
-    Write-Host $msg
+if ($DebugLog) {
+    Clear-Content $debugFile -ErrorAction SilentlyContinue
 }
 
 # ----------------------------------------------------------
 # Tageszähler
 # ----------------------------------------------------------
-$counterFile = ".\locationiq_counter.json"
-if (Test-Path $counterFile) {
-    $counter = Get-Content $counterFile | ConvertFrom-Json
-    if ($counter.date -ne (Get-Date).ToString("yyyy-MM-dd")) {
-        $counter = @{ date = (Get-Date).ToString("yyyy-MM-dd"); count = 0 }
-    }
-} else {
-    $counter = @{ date = (Get-Date).ToString("yyyy-MM-dd"); count = 0 }
+$Counter = Initialize-DailyCounter -CounterFile $counterFile
+
+# ----------------------------------------------------------
+# Verzeichnis & Key einlesen
+# ----------------------------------------------------------
+if (-not (Test-Path $dirFile)) {
+    Write-Host "FEHLER: $dirFile fehlt."
+    exit
 }
 
-# ----------------------------------------------------------
-# ISO2 → ISO3
-# ----------------------------------------------------------
-$isoMap = @{
- "DE"="DEU"; "AT"="AUT"; "CH"="CHE"; "FR"="FRA"; "ES"="ESP"; "IT"="ITA";
- "NL"="NLD"; "BE"="BEL"; "DK"="DNK"; "NO"="NOR"; "SE"="SWE"; "FI"="FIN";
- "PL"="POL"; "CZ"="CZE"; "PT"="PRT"; "GB"="GBR"; "US"="USA"; "JP"="JPN";
- "TH"="THA"; "LK"="LKA"; "CN"="CHN"
+$dirPath = (Get-Content $dirFile -Raw).Trim()
+if (-not (Test-Path $dirPath)) {
+    Write-Host "FEHLER: Verzeichnis existiert nicht."
+    exit
 }
 
-# ----------------------------------------------------------
-# API-Aufruf (deutsche Sprache)
-# ----------------------------------------------------------
-function Invoke-LIQ {
-    param([string]$url)
+$dir = (Get-Item $dirPath).FullName
 
-    if ($counter.count -ge $dailyLimit) {
-        Log "Tageslimit ($dailyLimit) erreicht – Abbruch."
-        exit
+if (-not (Test-Path $keyFile)) {
+    Write-Host "FEHLER: $keyFile fehlt."
+    exit
+}
+
+$locationIQKey = (Get-Content $keyFile -Raw).Trim()
+
+# ----------------------------------------------------------
+# LocationIQ API
+# ----------------------------------------------------------
+function Get-LocationIQ-EN($lat, $lon) {
+    
+    if (Test-DailyLimitReached -Counter $Counter -Limit $dailyLimit) {
+        Log "ABBRUCH: LocationIQ-Tageslimit ($dailyLimit) erreicht."
+        Save-DailyCounter -Counter $Counter -CounterFile $counterFile
+        exit 1
     }
-
+    
+    $Counter.count++
+    Save-DailyCounter -Counter $Counter -CounterFile $counterFile
+    
+    $url = "https://eu1.locationiq.com/v1/reverse.php" +
+           "?key=$locationIQKey&lat=$lat&lon=$lon" +
+           "&format=json&normalizeaddress=1&accept-language=en"
+    
+    DebugLog "API: $url"
+    
     try {
-        $resp = Invoke-WebRequest `
-            -Uri $url `
-            -Headers @{ "User-Agent" = $ua } `
-            -TimeoutSec 10 `
-            -ErrorAction Stop
-
-        $counter.count++
-        ($counter | ConvertTo-Json) | Set-Content $counterFile -Encoding UTF8
-        Start-Sleep -Seconds 3
-        return $resp
-
-    } catch {
-        if ($_.Exception.Response.StatusCode.value__ -eq 429) {
-            Log "Rate Limit (HTTP 429) – sofortiger Abbruch."
-            exit
-        }
-        Log "HTTP-Fehler: $($_.Exception.Message)"
-        Start-Sleep -Seconds 3
+        $resp = Invoke-WebRequest -Uri $url -Headers @{ "User-Agent" = $ua } -TimeoutSec 10 -ErrorAction Stop
+    }
+    catch {
+        DebugLog "HTTP-Fehler: $($_.Exception.Message)"
         return $null
     }
+    
+    return ($resp.Content | ConvertFrom-Json).address
 }
 
-# ----------------------------------------------------------
-# HAUPTSCHLEIFE
-# ----------------------------------------------------------
-Log "### ReverseGeocoding-LocationIQ-DE.ps1 gestartet ###"
-Log "### Arbeitsordner: $dir ###"
-Log "### Requests heute: $($counter.count) ###"
-Log ""
-
-Get-ChildItem -Path $dir -Filter *.jpg | ForEach-Object {
-
-    $file = $_.FullName
-    Log ""
-    Log "### Datei: $file"
-
-    $lat = & $exif -n -GPSLatitude  $file | ForEach-Object { ($_ -split ":")[1].Trim() }
-    $lon = & $exif -n -GPSLongitude $file | ForEach-Object { ($_ -split ":")[1].Trim() }
-
-    if (-not $lat -or -not $lon) {
-        Log "Keine GPS-Daten – übersprungen."
-        return
-    }
-
-    Log "LAT = $lat"
-    Log "LON = $lon"
-
-    $url = "https://eu1.locationiq.com/v1/reverse.php?key=$locationIQKey&lat=$lat&lon=$lon&format=json&normalizeaddress=1&accept-language=de"
-
-    $resp = Invoke-LIQ $url
-    if ($resp -eq $null) { Log "Keine Antwort – übersprungen."; return }
-
-    $json = $resp.Content | ConvertFrom-Json
-    $addr = $json.address
-
-    # Land
-    $country = $addr.country
-    if (-not $country) { $country = $addr.nation }
-    if (-not $country) { $country = "" }
-
-    # Ländercode ISO3
-    $alpha2 = $addr.country_code
-    if ($alpha2) {
-        $alpha2 = $alpha2.ToUpper()
-        $alpha3 = $isoMap[$alpha2]
-        if (-not $alpha3) { $alpha3 = $alpha2 + "X" }
-    } else {
-        $alpha3 = ""
-    }
-
-    # Region (Bundesland)
+function Extract-RegionCity($addr) {
+    
     $state = $addr.state
     if (-not $state) { $state = $addr.region }
     if (-not $state) { $state = $addr.state_district }
+    if (-not $state) { $state = $addr.county }
     if (-not $state) { $state = "" }
-
-    # Stadt
+    
     $city = $addr.city
     if (-not $city) { $city = $addr.town }
     if (-not $city) { $city = $addr.village }
+    if (-not $city) { $city = $addr.municipality }
+    if (-not $city) { $city = $addr.city_district }
+    if (-not $city) { $city = $addr.suburb }
     if (-not $city) { $city = $addr.county }
     if (-not $city) { $city = "" }
-
-    # SubLocation: bevorzugt benannter Ort, sonst Straße + Hausnummer
-    $sublocation = ""
-    $placeKeys = @(
-        "attraction", "building", "mall", "museum", "hotel", "restaurant",
-        "school", "hospital", "stadium", "cinema", "theatre", "university",
-        "college", "public_building", "place_of_worship"
-    )
-
-    foreach ($key in $placeKeys) {
-        if ($addr.$key) {
-            $sublocation = $addr.$key
-            break
-        }
+    
+    [PSCustomObject]@{
+        Region = $state
+        City   = $city
     }
+}
 
-    if ($sublocation -eq "" -and $addr.road) {
-        $sublocation = $addr.road
-        if ($addr.house_number) {
-            $sublocation += " " + $addr.house_number
-        }
+# ----------------------------------------------------------
+# Hauptlauf
+# ----------------------------------------------------------
+$modeText = Get-ProcessModeText -ProcessMode $ProcessMode
+
+Log "### ReverseGeocoding gestartet (Version 5.0, EN-only, $modeText) ###"
+Log "Arbeitsverzeichnis: $dir"
+Log "### LocationIQ-Requests heute: $($Counter.count) / $dailyLimit ###"
+Log ""
+
+$fileFilter = Get-MediaFileFilter -ProcessMode $ProcessMode
+$files = Get-ChildItem -Path $dir -Include $fileFilter -Recurse
+
+foreach ($f in $files) {
+    
+    $file = $f.FullName
+    $isVideo = Test-IsVideoFile $file
+    $fileType = if ($isVideo) { "Video" } else { "Bild" }
+    
+    Log ""
+    Log "### Datei ($fileType): $file"
+    DebugLog "Datei: $file (Typ: $fileType)"
+    
+    # GPS auslesen (Library-Funktion)
+    $gps = Get-GPSCoordinates -FilePath $file
+    
+    if (-not $gps) {
+        Log "Keine GPS-Daten – übersprungen."
+        continue
     }
-
-    # Detaillierte Ausgabe aller Werte
-    Log ("→ Geodaten extrahiert:")
-    Log ("   Land:           $country")
-    Log ("   Code (ISO3):    $alpha3")
-    Log ("   Region (Bund):  $state")
-    Log ("   Stadt:          $city")
-    Log ("   SubLocation:    $sublocation")
-
-    # IPTC + XMP schreiben
-    & $exif -overwrite_original `
-      -IPTC:Country-PrimaryLocationName="$country" `
-      -IPTC:Country-PrimaryLocationCode="$alpha3" `
-      -IPTC:Province-State="$state" `
-      -IPTC:City="$city" `
-      -IPTC:Sub-location="$sublocation" `
-      -XMP:LocationShownCountryName="$country" `
-      -XMP:LocationShownProvinceState="$state" `
-      -XMP:LocationShownCity="$city" `
-      -XMP:LocationShownSublocation="$sublocation" `
-      "$file"
-
-    Log "→ IPTC und XMP aktualisiert"
+    
+    $lat = $gps.Latitude
+    $lon = $gps.Longitude
+    DebugLog "GPS: lat=$lat, lon=$lon"
+    
+    # Stadt schon vorhanden? (Library-Funktion)
+    if (Test-HasLocationMetadata -FilePath $file -CheckField "City") {
+        $existingCity = if ($isVideo) {
+            & $Global:ExifToolPath -s3 -XMP-iptcExt:LocationShownCity $file
+        } else {
+            & $Global:ExifToolPath -s3 -IPTC:City $file
+        }
+        Log "Stadt vorhanden ('$existingCity') – übersprungen."
+        continue
+    }
+    
+    # Geodaten abrufen
+    $addr = Get-LocationIQ-EN $lat $lon
+    if (-not $addr) {
+        Log "Keine EN-Daten – übersprungen."
+        continue
+    }
+    
+    $rc = Extract-RegionCity $addr
+    
+    # Nur Lateinschrift akzeptieren (Library-Funktion)
+    $probe = "$($addr.country) $($rc.Region) $($rc.City)"
+    if (-not (Test-IsLatinText $probe)) {
+        Log "Nicht-lateinische Zeichen – übersprungen."
+        continue
+    }
+    
+    # ISO3-Code (Library-Funktion)
+    $alpha3 = ConvertTo-ISO3 -ISO2Code $addr.country_code
+    
+    $country = $addr.country
+    if (-not $country) { $country = "" }
+    
+    Log "→ Land:   $country"
+    Log "→ Region: $($rc.Region)"
+    Log "→ Stadt:  $($rc.City)"
+    
+    # Metadaten schreiben (Library-Funktion)
+    $result = Write-LocationMetadata -FilePath $file `
+        -Country $country `
+        -CountryCode $alpha3 `
+        -Region $rc.Region `
+        -City $rc.City
+    
+    Log "→ $result aktualisiert"
 }
 
 Log ""
-Log "### Lauf beendet. Requests heute: $($counter.count) ###"
+Log "### Lauf beendet – LocationIQ-Requests heute: $($Counter.count) ###"
